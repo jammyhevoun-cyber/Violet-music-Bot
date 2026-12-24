@@ -33,8 +33,11 @@ function getSession(guildId) {
       guildId,
       player: createAudioPlayer(),
       audio: null,
-      request: 0,
-      loading: false, // a r!p or autoplay pick is being fetched
+      queue: [],
+      loading: 0, // r!p songs still being looked up
+      adding: Promise.resolve(), // keeps looked-up songs in the order they were asked for
+      picking: false, // autoplay is looking for a song
+      skipped: false,
       autoplay: false,
       stay: false, // 24/7
       track: null, // last track started, which autoplay follows on from
@@ -80,7 +83,7 @@ function waitThenLeave(session) {
   clearTimeout(session.idleTimer);
   if (session.stay) return;
   session.idleTimer = setTimeout(() => {
-    if (session.loading || session.player.state.status !== AudioPlayerStatus.Idle) return;
+    if (session.loading || session.picking || session.player.state.status !== AudioPlayerStatus.Idle) return;
     leave(session.guildId);
     notify(session, 'Left the voice channel because nothing was playing for 5 minutes.');
   }, IDLE_LEAVE_MS);
@@ -89,13 +92,29 @@ function waitThenLeave(session) {
 function onTrackEnd(session, oldState) {
   if (sessions.get(session.guildId) !== session) return; // the bot is leaving
   stopAudio(session);
-  if (session.loading) return; // the pending track takes over
-  // A track that ends almost at once did not really play.
-  session.failures = oldState.resource?.playbackDuration < 5_000 ? session.failures + 1 : 0;
-  if (session.track) {
-    const what = session.failures ? 'Could not play' : 'Finished playing';
-    notify(session, `${what} **${session.track.title}**.`);
+  if (session.skipped) {
+    session.skipped = false;
+    session.failures = 0;
+  } else {
+    // A track that ends almost at once did not really play.
+    session.failures = oldState.resource?.playbackDuration < 5_000 ? session.failures + 1 : 0;
+    if (session.track) {
+      const what = session.failures ? 'Could not play' : 'Finished playing';
+      notify(session, `${what} **${session.track.title}**.`);
+    }
   }
+
+  const next = session.queue.shift();
+  if (next) {
+    startTrack(session, next);
+    notify(session, `Playing: **${next.title}**`);
+    return;
+  }
+  whenQueueEmpty(session);
+}
+
+function whenQueueEmpty(session) {
+  if (session.loading) return; // a song is on its way
   if (session.autoplay) {
     if (session.failures < 3) return playRelated(session);
     notify(session, 'Autoplay stopped because several songs failed.');
@@ -105,9 +124,14 @@ function onTrackEnd(session, oldState) {
 
 async function playRelated(session) {
   if (!session.track) return waitThenLeave(session);
-  const request = session.request;
-  const outdated = () => request !== session.request || !session.autoplay;
-  session.loading = true;
+  if (session.picking) return;
+  // True once the bot left, autoplay was turned off, or someone asked for a song meanwhile.
+  const outdated = () =>
+    sessions.get(session.guildId) !== session ||
+    !session.autoplay ||
+    session.loading > 0 ||
+    session.player.state.status !== AudioPlayerStatus.Idle;
+  session.picking = true;
   try {
     const track = await findRelated(session.track, session.played);
     if (outdated()) return;
@@ -120,17 +144,15 @@ async function playRelated(session) {
       await notify(session, 'Autoplay could not find another song.');
     }
   } finally {
-    // A newer r!p owns the flag now.
-    if (request === session.request) session.loading = false;
+    session.picking = false;
   }
 }
 
 function leave(guildId) {
   const session = sessions.get(guildId);
   if (session) {
-    session.request++; // cancels a track that is still loading
     clearTimeout(session.idleTimer);
-    sessions.delete(guildId);
+    sessions.delete(guildId); // songs still being looked up are dropped
     session.player.stop(true);
     stopAudio(session);
   }
@@ -208,26 +230,47 @@ async function play(message, input) {
 
   const session = await join(message);
   if (!session) return;
-  const request = ++session.request;
-  // True once a newer r!p or a r!l has replaced this one.
-  const outdated = () => request !== session.request;
-  session.loading = true;
+  session.loading++;
+  // Look up right away, but add to the queue in the order the songs were asked for.
+  const lookup = findTrack(input);
+  lookup.catch(() => {}); // handled below, once earlier songs are in
+  session.adding = session.adding.then(() => addTrack(session, message, lookup));
+  await session.adding;
+}
 
+async function addTrack(session, message, lookup) {
+  let track;
   try {
-    const track = await findTrack(input);
-    if (outdated()) return;
+    track = await lookup;
+  } catch (err) {
+    console.error('Play failed:', err.message);
+  }
+  session.loading--;
+  if (sessions.get(session.guildId) !== session) return; // r!l while looking up
 
+  const idle = session.player.state.status === AudioPlayerStatus.Idle;
+  if (!track) {
+    reply(message, 'Could not play that. Try another link or song name.');
+    if (idle) whenQueueEmpty(session);
+  } else if (idle) {
     session.failures = 0;
     startTrack(session, track);
-    session.loading = false;
-    return reply(message, `Playing: **${track.title}**`);
-  } catch (err) {
-    if (outdated()) return;
-    session.loading = false;
-    console.error('Play failed:', err.message);
-    if (session.player.state.status === AudioPlayerStatus.Idle) waitThenLeave(session);
-    return reply(message, 'Could not play that. Try another link or song name.');
+    reply(message, `Playing: **${track.title}**`);
+  } else {
+    session.queue.push(track);
+    reply(message, `Added to queue (#${session.queue.length}): **${track.title}**`);
   }
+}
+
+async function skip(message) {
+  const session = sessions.get(message.guild.id);
+  if (!session || session.player.state.status === AudioPlayerStatus.Idle) {
+    return reply(message, 'Nothing is playing.');
+  }
+  await reply(message, `Skipped **${session.track.title}**.`);
+  if (session.player.state.status === AudioPlayerStatus.Idle) return; // it ended meanwhile
+  session.skipped = true;
+  session.player.stop(true);
 }
 
 async function toggleAutoplay(message) {
@@ -273,6 +316,7 @@ client.on(Events.MessageCreate, async (message) => {
     if (await join(message)) await reply(message, 'Joined your voice channel.');
   }
   if (command === 'p') await play(message, words.join(' '));
+  if (command === 's') await skip(message);
   if (command === 'auto') await toggleAutoplay(message);
   if (command === '247') await toggleStay(message);
   if (command === 'l') {

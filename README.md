@@ -3,8 +3,9 @@
 | Command | What it does |
 | --- | --- |
 | `r!join` | Joins your voice channel |
-| `r!p <song name, or a SoundCloud, YouTube or Spotify track link>` | Plays it |
-| `r!l` | Leaves the voice channel |
+| `r!p <song name, or a SoundCloud, YouTube or Spotify track link>` | Plays it, or adds it to the queue if a song is playing |
+| `r!s` | Skips to the next song |
+| `r!l` | Leaves the voice channel and clears the queue |
 | `r!auto` | Turns autoplay of related songs on or off |
 | `r!247` | Turns 24/7 on or off |
 
