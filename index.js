@@ -59,13 +59,18 @@ function stopAudio(session) {
   session.audio = null;
 }
 
+// Every message the bot sends is an embed (needs the Embed Links permission).
+function embed(text) {
+  return { embeds: [{ description: text, color: 0x5865f2 }] };
+}
+
 // Tells people what the bot did on its own: in the voice channel's chat, or by DM if it cannot post there.
 async function notify(session, text) {
   try {
-    await session.textChannel.send(text);
+    await session.textChannel.send(embed(text));
   } catch (err) {
     console.error('Message failed:', err.message);
-    await session.user?.send(text).catch((dmErr) => console.error('DM failed:', dmErr.message));
+    await session.user?.send(embed(text)).catch((dmErr) => console.error('DM failed:', dmErr.message));
   }
 }
 
@@ -194,10 +199,10 @@ function connect(channel) {
 // A reply can fail (missing permission, deleted message); log it and keep running.
 // Answers go to the voice channel's chat. Outside a voice channel, reply where the command was typed.
 function reply(message, text, channel = sessions.get(message.guild.id)?.textChannel ?? message.member?.voice?.channel) {
-  const sent = channel && channel.id !== message.channel.id ? channel.send(text) : message.reply(text);
+  const sent = channel && channel.id !== message.channel.id ? channel.send(embed(text)) : message.reply(embed(text));
   return sent.catch(async (err) => {
     console.error('Reply failed:', err.message);
-    await message.author.send(text).catch((dmErr) => console.error('DM failed:', dmErr.message));
+    await message.author.send(embed(text)).catch((dmErr) => console.error('DM failed:', dmErr.message));
   });
 }
 
