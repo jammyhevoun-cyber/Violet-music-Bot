@@ -171,7 +171,7 @@ async function join(message) {
 }
 
 async function play(message, input) {
-  if (!input) return reply(message, 'Type `r!p` followed by a song name, YouTube link or Spotify track link.');
+  if (!input) return reply(message, 'Type `r!p` followed by a song name or a SoundCloud, YouTube or Spotify link.');
 
   const session = await join(message);
   if (!session) return;

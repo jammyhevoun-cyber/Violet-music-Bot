@@ -1,30 +1,13 @@
 const { execFile, spawn } = require('child_process');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 
 const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
-// yt-dlp needs a JavaScript runtime for YouTube; use the Node running the bot.
-const BASE_ARGS = ['--js-runtimes', `node:${process.execPath}`, '--no-playlist', '--no-warnings', '-f', 'bestaudio/best'];
-
-// YouTube blocks many hosting servers unless the request is signed in. YOUTUBE_COOKIES holds a
-// cookies.txt export, either as is or base64-encoded (which survives single-line inputs).
-const cookies = process.env.YOUTUBE_COOKIES?.trim();
-if (cookies) {
-  const text = cookies.includes('\t') ? cookies : Buffer.from(cookies, 'base64').toString('utf8');
-  if (text.includes('\t')) {
-    // A private directory; yt-dlp writes refreshed cookies back to the file.
-    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'yt-')), 'cookies.txt');
-    fs.writeFileSync(file, `# Netscape HTTP Cookie File\n${text}\n`, { mode: 0o600 });
-    BASE_ARGS.push('--cookies', file);
-  } else {
-    console.error('YOUTUBE_COOKIES is not a cookies.txt export; ignoring it.');
-  }
-}
-
+// The audio comes from SoundCloud, because YouTube blocks requests from hosting servers.
+// "preview" formats are 30-second samples of subscriber-only songs, so they are excluded.
+const BASE_ARGS = ['--no-playlist', '--no-warnings', '-f', 'bestaudio[format_id!*=preview]/best[format_id!*=preview]'];
 const YOUTUBE_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
+const SOUNDCLOUD_HOSTS = ['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com'];
 
-// Spotify has no audio to stream, so read the song's name and find it on YouTube.
+// Spotify has no audio to stream, so read the song's name and find it on SoundCloud.
 async function spotifySearchTerms(url) {
   const res = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0 (compatible; bot)' },
@@ -41,24 +24,40 @@ async function spotifySearchTerms(url) {
     .trim();
 }
 
-async function toTarget(input) {
-  if (!/^https?:\/\//i.test(input)) return `ytsearch1:${input}`;
-  const { hostname, pathname } = new URL(input);
-  if (hostname === 'open.spotify.com' && pathname.includes('/track/')) {
-    return `ytsearch1:${await spotifySearchTerms(input)}`;
-  }
-  if (YOUTUBE_HOSTS.includes(hostname)) return input;
-  throw new Error('Only YouTube links and Spotify track links are supported');
+// A YouTube link is only used to learn the song's name.
+async function youtubeSearchTerms(url) {
+  const res = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`, {
+    signal: AbortSignal.timeout(10_000)
+  });
+  if (!res.ok) throw new Error('Could not read that YouTube link');
+  const { title } = await res.json();
+  // Drop "(Official Video)", "[4K Remaster]" and the like, which narrow the search too much.
+  return title.replace(/[([][^)\]]*(official|video|audio|lyric|remaster|4k|hd)[^)\]]*[)\]]/gi, '').trim();
 }
 
-// Runs yt-dlp and parses the JSON it prints.
+// Several results, because many popular songs are locked and have to be skipped.
+const search = (terms) => `scsearch8:${terms}`;
+
+async function toTarget(input) {
+  if (!/^https?:\/\//i.test(input)) return search(input);
+  const { hostname, pathname } = new URL(input);
+  if (hostname === 'open.spotify.com' && pathname.includes('/track/')) {
+    return search(await spotifySearchTerms(input));
+  }
+  if (YOUTUBE_HOSTS.includes(hostname)) return search(await youtubeSearchTerms(input));
+  if (SOUNDCLOUD_HOSTS.includes(hostname)) return input;
+  throw new Error('Only SoundCloud, YouTube and Spotify track links are supported');
+}
+
+// Runs yt-dlp and parses the JSON it prints. With -i it skips locked results, and still
+// exits with an error when it skipped any, so the output decides whether it worked.
 async function dumpJson(args) {
   const stdout = await new Promise((resolve, reject) => {
     execFile(
       YTDLP,
-      [...BASE_ARGS, '--dump-single-json', ...args],
+      [...BASE_ARGS, '-i', '--dump-single-json', ...args],
       { timeout: 45_000, maxBuffer: 20 * 1024 * 1024 },
-      (err, out, errOut) => (err ? reject(new Error(errOut.trim() || err.message)) : resolve(out))
+      (err, out, errOut) => (out.trim() ? resolve(out) : reject(new Error(errOut.trim() || err?.message)))
     );
   });
   return JSON.parse(stdout);
@@ -66,18 +65,24 @@ async function dumpJson(args) {
 
 async function findTrack(input) {
   const data = await dumpJson(['--', await toTarget(input)]);
-  const video = data.entries ? data.entries[0] : data;
-  if (!video) throw new Error('No results');
-  return { id: video.id, title: video.title, url: video.webpage_url };
+  const found = data?.entries ? data.entries.find(Boolean) : data;
+  if (!found) throw new Error('No playable results');
+  return { id: String(found.id), title: found.title, url: found.webpage_url };
 }
 
-// The next song from YouTube's mix for this track, skipping ones already played.
+// The next song from SoundCloud's recommendations, skipping played and locked ones.
 async function findRelated(track, played) {
-  const mix = `https://www.youtube.com/watch?v=${track.id}&list=RD${track.id}`;
-  const data = await dumpJson(['--yes-playlist', '--flat-playlist', '--playlist-end', '25', '--', mix]);
-  const next = data.entries?.find((video) => !played.has(video.id));
-  if (!next) throw new Error('No related track found');
-  return { id: next.id, title: next.title, url: `https://www.youtube.com/watch?v=${next.id}` };
+  const page = `${track.url.split('?')[0]}/recommended`;
+  const data = await dumpJson(['--flat-playlist', '--playlist-end', '15', '--', page]);
+  for (const next of data?.entries ?? []) {
+    if (played.has(String(next.id))) continue;
+    try {
+      return await findTrack(next.url);
+    } catch (err) {
+      console.error('Skipped a related track:', err.message);
+    }
+  }
+  throw new Error('No related track found');
 }
 
 // Returns the yt-dlp process; its stdout is the audio.
