@@ -10,7 +10,7 @@
 | `r!247` | Turns 24/7 on or off |
 
 The bot posts in the chat of its voice channel when a song finishes, autoplay picks or fails, or it leaves or is
-disconnected. Replies to commands go there too, all as embeds, so the bot needs **Embed Links**. If it cannot post there, it sends a direct message instead.
+disconnected. Replies to commands go there too, all as embeds, so the bot needs **Embed Links**.
 
 With 24/7 off, the bot leaves after 5 minutes with nothing playing. Settings reset when the bot
 leaves or restarts.
