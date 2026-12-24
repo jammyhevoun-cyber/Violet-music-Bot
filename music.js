@@ -1,8 +1,27 @@
 const { execFile, spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
 // yt-dlp needs a JavaScript runtime for YouTube; use the Node running the bot.
 const BASE_ARGS = ['--js-runtimes', `node:${process.execPath}`, '--no-playlist', '--no-warnings', '-f', 'bestaudio/best'];
+
+// YouTube blocks many hosting servers unless the request is signed in. YOUTUBE_COOKIES holds a
+// cookies.txt export, either as is or base64-encoded (which survives single-line inputs).
+const cookies = process.env.YOUTUBE_COOKIES?.trim();
+if (cookies) {
+  const text = cookies.includes('\t') ? cookies : Buffer.from(cookies, 'base64').toString('utf8');
+  if (text.includes('\t')) {
+    // A private directory; yt-dlp writes refreshed cookies back to the file.
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'yt-')), 'cookies.txt');
+    fs.writeFileSync(file, `# Netscape HTTP Cookie File\n${text}\n`, { mode: 0o600 });
+    BASE_ARGS.push('--cookies', file);
+  } else {
+    console.error('YOUTUBE_COOKIES is not a cookies.txt export; ignoring it.');
+  }
+}
+
 const YOUTUBE_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
 
 // Spotify has no audio to stream, so read the song's name and find it on YouTube.

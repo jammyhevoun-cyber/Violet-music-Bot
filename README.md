@@ -13,5 +13,8 @@ leaves or restarts.
 
 Set the `BOT_TOKEN` variable and turn on **Message Content Intent** in the Discord Developer Portal.
 
+If YouTube answers "Sign in to confirm you're not a bot", set `YOUTUBE_COOKIES` to a `cookies.txt`
+export from a spare Google account (base64-encoded if your input box is a single line).
+
 Railway builds the bot from the `Dockerfile`. To run it on your own computer, install
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) and Node 22.12 or newer, then `npm install && npm start`.
