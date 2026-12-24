@@ -82,4 +82,4 @@ player.on('error', (error) => {
   console.error('Audio player error:', error.message);
 });
 
-client.login(process.env.BOT_TOKEN MTU4NTYwOTM1MDk0NzI3ODg2MA.G8MbXZ.J7-DFxS_G2_lFuqSoOZ5dyrUgtC916Kj7teStA);
+client.login(process.env.BOT_TOKEN );
