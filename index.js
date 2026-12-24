@@ -41,6 +41,7 @@ function getSession(guildId) {
       played: new Set(),
       failures: 0,
       textChannel: null,
+      user: null, // who last used a command, messaged directly if the channel refuses
       idleTimer: null
     };
     session.player.on('error', (error) => console.error('Audio player error:', error.message));
@@ -53,6 +54,16 @@ function getSession(guildId) {
 function stopAudio(session) {
   session.audio?.kill();
   session.audio = null;
+}
+
+// Tells people what the bot did on its own: in the channel, or by DM if it cannot post there.
+async function notify(session, text) {
+  try {
+    await session.textChannel.send(text);
+  } catch (err) {
+    console.error('Message failed:', err.message);
+    await session.user?.send(text).catch((dmErr) => console.error('DM failed:', dmErr.message));
+  }
 }
 
 function startTrack(session, track) {
@@ -69,7 +80,9 @@ function waitThenLeave(session) {
   clearTimeout(session.idleTimer);
   if (session.stay) return;
   session.idleTimer = setTimeout(() => {
-    if (!session.loading && session.player.state.status === AudioPlayerStatus.Idle) leave(session.guildId);
+    if (session.loading || session.player.state.status !== AudioPlayerStatus.Idle) return;
+    leave(session.guildId);
+    notify(session, 'Left the voice channel because nothing was playing for 5 minutes.');
   }, IDLE_LEAVE_MS);
 }
 
@@ -79,7 +92,14 @@ function onTrackEnd(session, oldState) {
   if (session.loading) return; // the pending track takes over
   // A track that ends almost at once did not really play.
   session.failures = oldState.resource?.playbackDuration < 5_000 ? session.failures + 1 : 0;
-  if (session.autoplay && session.failures < 3) return playRelated(session);
+  if (session.track) {
+    const what = session.failures ? 'Could not play' : 'Finished playing';
+    notify(session, `${what} **${session.track.title}**.`);
+  }
+  if (session.autoplay) {
+    if (session.failures < 3) return playRelated(session);
+    notify(session, 'Autoplay stopped because several songs failed.');
+  }
   waitThenLeave(session);
 }
 
@@ -92,10 +112,13 @@ async function playRelated(session) {
     const track = await findRelated(session.track, session.played);
     if (outdated()) return;
     startTrack(session, track);
-    await session.textChannel?.send(`Autoplay: **${track.title}**`);
+    await notify(session, `Autoplay: **${track.title}**`);
   } catch (err) {
     console.error('Autoplay failed:', err.message);
-    if (!outdated()) waitThenLeave(session);
+    if (!outdated()) {
+      waitThenLeave(session);
+      await notify(session, 'Autoplay could not find another song.');
+    }
   } finally {
     // A newer r!p owns the flag now.
     if (request === session.request) session.loading = false;
@@ -132,8 +155,14 @@ function connect(channel) {
         ]);
       } catch {
         if (connection.state.status === VoiceConnectionStatus.Destroyed) return;
-        if (sessions.get(channel.guild.id)?.stay) connection.rejoin();
-        else leave(channel.guild.id);
+        const session = sessions.get(channel.guild.id);
+        if (session?.stay) {
+          connection.rejoin();
+          notify(session, 'I was disconnected. Rejoining because 24/7 is on.');
+        } else {
+          leave(channel.guild.id);
+          if (session) notify(session, 'I was disconnected from the voice channel.');
+        }
       }
     });
   }
@@ -142,7 +171,10 @@ function connect(channel) {
 
 // A reply can fail (missing permission, deleted message); log it and keep running.
 function reply(message, text) {
-  return message.reply(text).catch((err) => console.error('Reply failed:', err.message));
+  return message.reply(text).catch(async (err) => {
+    console.error('Reply failed:', err.message);
+    await message.author.send(text).catch((dmErr) => console.error('DM failed:', dmErr.message));
+  });
 }
 
 // Joins the author's voice channel. Returns the session, or null after telling them why not.
@@ -155,6 +187,7 @@ async function join(message) {
 
   const session = getSession(message.guild.id);
   session.textChannel = message.channel;
+  session.user = message.author;
   try {
     const connection = connect(channel);
     await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
@@ -200,6 +233,7 @@ async function play(message, input) {
 async function toggleAutoplay(message) {
   const session = getSession(message.guild.id);
   session.textChannel = message.channel;
+  session.user = message.author;
   session.autoplay = !session.autoplay;
   session.failures = 0;
   await reply(message, `Autoplay is **${session.autoplay ? 'on' : 'off'}**.`);

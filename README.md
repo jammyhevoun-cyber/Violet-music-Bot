@@ -8,6 +8,9 @@
 | `r!auto` | Turns autoplay of related songs on or off |
 | `r!247` | Turns 24/7 on or off |
 
+The bot posts a message when a song finishes, autoplay picks or fails, or it leaves or is
+disconnected. If it cannot post in the channel, it sends a direct message instead.
+
 With 24/7 off, the bot leaves after 5 minutes with nothing playing. Settings reset when the bot
 leaves or restarts.
 
