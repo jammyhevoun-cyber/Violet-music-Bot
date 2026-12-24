@@ -1,4 +1,7 @@
 const { execFile, spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
 // The audio comes from SoundCloud, because YouTube blocks requests from hosting servers.
@@ -87,7 +90,11 @@ async function findRelated(track, played) {
 
 // Returns the yt-dlp process; its stdout is the audio.
 function openAudio(url) {
-  const child = spawn(YTDLP, [...BASE_ARGS, '--quiet', '-o', '-', '--', url], { stdio: ['ignore', 'pipe', 'pipe'] });
+  // yt-dlp saves pieces of the song in its working folder under fixed names. A skipped song leaves
+  // its pieces behind, and a shared folder would let the next song play them.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'song-'));
+  const child = spawn(YTDLP, [...BASE_ARGS, '--quiet', '-o', '-', '--', url], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.on('close', () => fs.rm(cwd, { recursive: true, force: true }, () => {}));
   child.on('error', (err) => console.error('yt-dlp failed to start:', err.message));
   child.stderr.on('data', (data) => console.error('yt-dlp:', data.toString().trim()));
   return child;
