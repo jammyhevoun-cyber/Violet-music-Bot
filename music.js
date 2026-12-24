@@ -32,20 +32,33 @@ async function toTarget(input) {
   throw new Error('Only YouTube links and Spotify track links are supported');
 }
 
-async function findTrack(input) {
-  const target = await toTarget(input);
+// Runs yt-dlp and parses the JSON it prints.
+async function dumpJson(args) {
   const stdout = await new Promise((resolve, reject) => {
     execFile(
       YTDLP,
-      [...BASE_ARGS, '--dump-single-json', '--', target],
+      [...BASE_ARGS, '--dump-single-json', ...args],
       { timeout: 45_000, maxBuffer: 20 * 1024 * 1024 },
       (err, out, errOut) => (err ? reject(new Error(errOut.trim() || err.message)) : resolve(out))
     );
   });
-  const data = JSON.parse(stdout);
+  return JSON.parse(stdout);
+}
+
+async function findTrack(input) {
+  const data = await dumpJson(['--', await toTarget(input)]);
   const video = data.entries ? data.entries[0] : data;
   if (!video) throw new Error('No results');
-  return { title: video.title, url: video.webpage_url };
+  return { id: video.id, title: video.title, url: video.webpage_url };
+}
+
+// The next song from YouTube's mix for this track, skipping ones already played.
+async function findRelated(track, played) {
+  const mix = `https://www.youtube.com/watch?v=${track.id}&list=RD${track.id}`;
+  const data = await dumpJson(['--yes-playlist', '--flat-playlist', '--playlist-end', '25', '--', mix]);
+  const next = data.entries?.find((video) => !played.has(video.id));
+  if (!next) throw new Error('No related track found');
+  return { id: next.id, title: next.title, url: `https://www.youtube.com/watch?v=${next.id}` };
 }
 
 // Returns the yt-dlp process; its stdout is the audio.
@@ -56,4 +69,4 @@ function openAudio(url) {
   return child;
 }
 
-module.exports = { findTrack, openAudio };
+module.exports = { findTrack, findRelated, openAudio };

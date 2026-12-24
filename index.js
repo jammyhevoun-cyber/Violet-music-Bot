@@ -8,7 +8,11 @@ const {
   AudioPlayerStatus,
   VoiceConnectionStatus
 } = require('@discordjs/voice');
-const { findTrack, openAudio } = require('./music');
+const { findTrack, findRelated, openAudio } = require('./music');
+
+const PREFIX = 'r!';
+// Without 24/7 the bot leaves after this long with nothing playing.
+const IDLE_LEAVE_MS = 5 * 60_000;
 
 const client = new Client({
   intents: [
@@ -25,9 +29,22 @@ const sessions = new Map();
 function getSession(guildId) {
   let session = sessions.get(guildId);
   if (!session) {
-    session = { player: createAudioPlayer(), audio: null, request: 0 };
+    session = {
+      guildId,
+      player: createAudioPlayer(),
+      audio: null,
+      request: 0,
+      loading: false, // a r!p or autoplay pick is being fetched
+      autoplay: false,
+      stay: false, // 24/7
+      track: null, // last track started, which autoplay follows on from
+      played: new Set(),
+      failures: 0,
+      textChannel: null,
+      idleTimer: null
+    };
     session.player.on('error', (error) => console.error('Audio player error:', error.message));
-    session.player.on(AudioPlayerStatus.Idle, () => stopAudio(session));
+    session.player.on(AudioPlayerStatus.Idle, (oldState) => onTrackEnd(session, oldState));
     sessions.set(guildId, session);
   }
   return session;
@@ -38,13 +55,61 @@ function stopAudio(session) {
   session.audio = null;
 }
 
+function startTrack(session, track) {
+  clearTimeout(session.idleTimer);
+  stopAudio(session);
+  session.track = track;
+  session.played.add(track.id);
+  if (session.played.size > 50) session.played.delete(session.played.values().next().value);
+  session.audio = openAudio(track.url);
+  session.player.play(createAudioResource(session.audio.stdout));
+}
+
+function waitThenLeave(session) {
+  clearTimeout(session.idleTimer);
+  if (session.stay) return;
+  session.idleTimer = setTimeout(() => {
+    if (!session.loading && session.player.state.status === AudioPlayerStatus.Idle) leave(session.guildId);
+  }, IDLE_LEAVE_MS);
+}
+
+function onTrackEnd(session, oldState) {
+  if (sessions.get(session.guildId) !== session) return; // the bot is leaving
+  stopAudio(session);
+  if (session.loading) return; // the pending track takes over
+  // A track that ends almost at once did not really play.
+  session.failures = oldState.resource?.playbackDuration < 5_000 ? session.failures + 1 : 0;
+  if (session.autoplay && session.failures < 3) return playRelated(session);
+  waitThenLeave(session);
+}
+
+async function playRelated(session) {
+  if (!session.track) return waitThenLeave(session);
+  const request = session.request;
+  const outdated = () => request !== session.request || !session.autoplay;
+  session.loading = true;
+  try {
+    const track = await findRelated(session.track, session.played);
+    if (outdated()) return;
+    startTrack(session, track);
+    await session.textChannel?.send(`Autoplay: **${track.title}**`);
+  } catch (err) {
+    console.error('Autoplay failed:', err.message);
+    if (!outdated()) waitThenLeave(session);
+  } finally {
+    // A newer r!p owns the flag now.
+    if (request === session.request) session.loading = false;
+  }
+}
+
 function leave(guildId) {
   const session = sessions.get(guildId);
   if (session) {
-    session.request++; // cancels a !play that is still loading
+    session.request++; // cancels a track that is still loading
+    clearTimeout(session.idleTimer);
+    sessions.delete(guildId);
     session.player.stop(true);
     stopAudio(session);
-    sessions.delete(guildId);
   }
   getVoiceConnection(guildId)?.destroy();
 }
@@ -66,7 +131,9 @@ function connect(channel) {
           entersState(connection, VoiceConnectionStatus.Connecting, 5_000)
         ]);
       } catch {
-        if (connection.state.status !== VoiceConnectionStatus.Destroyed) leave(channel.guild.id);
+        if (connection.state.status === VoiceConnectionStatus.Destroyed) return;
+        if (sessions.get(channel.guild.id)?.stay) connection.rejoin();
+        else leave(channel.guild.id);
       }
     });
   }
@@ -78,35 +145,82 @@ function reply(message, text) {
   return message.reply(text).catch((err) => console.error('Reply failed:', err.message));
 }
 
-async function play(message, input) {
+// Joins the author's voice channel. Returns the session, or null after telling them why not.
+async function join(message) {
   const channel = message.member?.voice?.channel;
-  if (!channel) return reply(message, 'Join a voice channel first!');
-  if (!input) return reply(message, 'Type `!play` followed by a song name, YouTube link or Spotify track link.');
+  if (!channel) {
+    await reply(message, 'Join a voice channel first!');
+    return null;
+  }
 
   const session = getSession(message.guild.id);
+  session.textChannel = message.channel;
+  try {
+    const connection = connect(channel);
+    await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+    if (sessions.get(message.guild.id) !== session) return null; // r!l while connecting
+    connection.subscribe(session.player);
+    if (session.player.state.status === AudioPlayerStatus.Idle) waitThenLeave(session);
+    return session;
+  } catch (err) {
+    console.error('Join failed:', err.message);
+    leave(message.guild.id);
+    await reply(message, 'Could not join your voice channel. Check that I can Connect and Speak there.');
+    return null;
+  }
+}
+
+async function play(message, input) {
+  if (!input) return reply(message, 'Type `r!p` followed by a song name, YouTube link or Spotify track link.');
+
+  const session = await join(message);
+  if (!session) return;
   const request = ++session.request;
-  // True once a newer !play or a !stop has replaced this one.
+  // True once a newer r!p or a r!l has replaced this one.
   const outdated = () => request !== session.request;
+  session.loading = true;
 
   try {
     const track = await findTrack(input);
     if (outdated()) return;
 
-    const connection = connect(channel);
-    await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-    if (outdated()) return;
-
-    stopAudio(session);
-    session.audio = openAudio(track.url);
-    connection.subscribe(session.player);
-    session.player.play(createAudioResource(session.audio.stdout));
+    session.failures = 0;
+    startTrack(session, track);
+    session.loading = false;
     return reply(message, `Playing: **${track.title}**`);
   } catch (err) {
     if (outdated()) return;
+    session.loading = false;
     console.error('Play failed:', err.message);
-    if (session.player.state.status === AudioPlayerStatus.Idle) leave(message.guild.id);
+    if (session.player.state.status === AudioPlayerStatus.Idle) waitThenLeave(session);
     return reply(message, 'Could not play that. Try another link or song name.');
   }
+}
+
+async function toggleAutoplay(message) {
+  const session = getSession(message.guild.id);
+  session.textChannel = message.channel;
+  session.autoplay = !session.autoplay;
+  session.failures = 0;
+  await reply(message, `Autoplay is **${session.autoplay ? 'on' : 'off'}**.`);
+  const idle = session.player.state.status === AudioPlayerStatus.Idle;
+  if (session.autoplay && idle && !session.loading && getVoiceConnection(message.guild.id)) {
+    await playRelated(session);
+  }
+}
+
+async function toggleStay(message) {
+  let session = sessions.get(message.guild.id);
+  if (!session?.stay || !getVoiceConnection(message.guild.id)) {
+    session = await join(message);
+    if (!session) return;
+    session.stay = true;
+    clearTimeout(session.idleTimer);
+  } else {
+    session.stay = false;
+    if (session.player.state.status === AudioPlayerStatus.Idle) waitThenLeave(session);
+  }
+  await reply(message, `24/7 is **${session.stay ? 'on' : 'off'}**.`);
 }
 
 client.once(Events.ClientReady, () => {
@@ -117,13 +231,19 @@ client.once(Events.ClientReady, () => {
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
 
-  const [command, ...words] = message.content.trim().split(/\s+/);
+  const [first, ...words] = message.content.trim().split(/\s+/);
+  if (!first.toLowerCase().startsWith(PREFIX)) return;
+  const command = first.slice(PREFIX.length).toLowerCase();
 
-  if (command === '!play') await play(message, words.join(' '));
-
-  if (command === '!stop') {
+  if (command === 'join') {
+    if (await join(message)) await reply(message, 'Joined your voice channel.');
+  }
+  if (command === 'p') await play(message, words.join(' '));
+  if (command === 'auto') await toggleAutoplay(message);
+  if (command === '247') await toggleStay(message);
+  if (command === 'l') {
     leave(message.guild.id);
-    await reply(message, 'Stopped and left the voice channel.');
+    await reply(message, 'Left the voice channel.');
   }
 });
 
