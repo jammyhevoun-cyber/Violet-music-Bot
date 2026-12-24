@@ -43,7 +43,7 @@ function getSession(guildId) {
       track: null, // last track started, which autoplay follows on from
       played: new Set(),
       failures: 0,
-      textChannel: null,
+      textChannel: null, // the chat of the voice channel the bot is in
       user: null, // who last used a command, messaged directly if the channel refuses
       idleTimer: null
     };
@@ -59,7 +59,7 @@ function stopAudio(session) {
   session.audio = null;
 }
 
-// Tells people what the bot did on its own: in the channel, or by DM if it cannot post there.
+// Tells people what the bot did on its own: in the voice channel's chat, or by DM if it cannot post there.
 async function notify(session, text) {
   try {
     await session.textChannel.send(text);
@@ -192,8 +192,10 @@ function connect(channel) {
 }
 
 // A reply can fail (missing permission, deleted message); log it and keep running.
-function reply(message, text) {
-  return message.reply(text).catch(async (err) => {
+// Answers go to the voice channel's chat. Outside a voice channel, reply where the command was typed.
+function reply(message, text, channel = sessions.get(message.guild.id)?.textChannel ?? message.member?.voice?.channel) {
+  const sent = channel && channel.id !== message.channel.id ? channel.send(text) : message.reply(text);
+  return sent.catch(async (err) => {
     console.error('Reply failed:', err.message);
     await message.author.send(text).catch((dmErr) => console.error('DM failed:', dmErr.message));
   });
@@ -208,7 +210,7 @@ async function join(message) {
   }
 
   const session = getSession(message.guild.id);
-  session.textChannel = message.channel;
+  session.textChannel = channel;
   session.user = message.author;
   try {
     const connection = connect(channel);
@@ -275,7 +277,6 @@ async function skip(message) {
 
 async function toggleAutoplay(message) {
   const session = getSession(message.guild.id);
-  session.textChannel = message.channel;
   session.user = message.author;
   session.autoplay = !session.autoplay;
   session.failures = 0;
@@ -320,8 +321,9 @@ client.on(Events.MessageCreate, async (message) => {
   if (command === 'auto') await toggleAutoplay(message);
   if (command === '247') await toggleStay(message);
   if (command === 'l') {
+    const channel = sessions.get(message.guild.id)?.textChannel; // forgotten by leave()
     leave(message.guild.id);
-    await reply(message, 'Left the voice channel.');
+    await reply(message, 'Left the voice channel.', channel ?? message.member?.voice?.channel);
   }
 });
 
