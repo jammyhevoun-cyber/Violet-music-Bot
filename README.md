@@ -2,6 +2,7 @@
 
 | Command | What it does |
 | --- | --- |
+| `r!help` | Shows the command list (needs **Attach Files**) |
 | `r!join` | Joins your voice channel |
 | `r!p <song name, or a SoundCloud, YouTube or Spotify track link>` | Plays it, or adds it to the queue if a song is playing |
 | `r!s` | Skips to the next song |

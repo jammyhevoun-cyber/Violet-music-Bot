@@ -11,6 +11,11 @@ const {
 const { findTrack, findRelated, openAudio } = require('./music');
 
 const PREFIX = 'r!';
+// The command list shown by r!help.
+const HELP = {
+  embeds: [{ image: { url: 'attachment://help.jpg' }, color: 0x5865f2 }],
+  files: [`${__dirname}/help.jpg`]
+};
 // Without 24/7 the bot leaves after this long with nothing playing.
 const IDLE_LEAVE_MS = 5 * 60_000;
 
@@ -60,6 +65,7 @@ function stopAudio(session) {
 
 // Every message the bot sends is an embed (needs the Embed Links permission).
 function embed(text) {
+  if (typeof text !== 'string') return text; // already a whole message
   return { embeds: [{ description: text, color: 0x5865f2 }] };
 }
 
@@ -311,6 +317,7 @@ client.on(Events.MessageCreate, async (message) => {
   if (!first.toLowerCase().startsWith(PREFIX)) return;
   const command = first.slice(PREFIX.length).toLowerCase();
 
+  if (command === 'help') await reply(message, HELP);
   if (command === 'join') {
     if (await join(message)) await reply(message, 'Joined your voice channel.');
   }
