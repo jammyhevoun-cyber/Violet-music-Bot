@@ -4,13 +4,14 @@ const os = require('os');
 const path = require('path');
 
 const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
-// The audio comes from SoundCloud, because YouTube blocks requests from hosting servers.
+// The audio comes from YouTube, with SoundCloud as the backup because YouTube sometimes blocks
+// hosting servers. yt-dlp needs a JavaScript runtime for YouTube, and Node is already here.
 // "preview" formats are 30-second samples of subscriber-only songs, so they are excluded.
-const BASE_ARGS = ['--no-playlist', '--no-warnings', '-f', 'bestaudio[format_id!*=preview]/best[format_id!*=preview]'];
+const BASE_ARGS = ['--no-playlist', '--no-warnings', '--js-runtimes', 'node', '-f', 'bestaudio[format_id!*=preview]/best[format_id!*=preview]'];
 const YOUTUBE_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
 const SOUNDCLOUD_HOSTS = ['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com'];
 
-// Spotify has no audio to stream, so read the song's name and find it on SoundCloud.
+// Spotify's audio is protected, so read the song's name and search for it.
 async function spotifySearchTerms(url) {
   const res = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0 (compatible; bot)' },
@@ -27,7 +28,7 @@ async function spotifySearchTerms(url) {
     .trim();
 }
 
-// A YouTube link is only used to learn the song's name.
+// The song's name, for finding it on SoundCloud when YouTube refuses the link.
 async function youtubeSearchTerms(url) {
   const res = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`, {
     signal: AbortSignal.timeout(10_000)
@@ -36,20 +37,6 @@ async function youtubeSearchTerms(url) {
   const { title } = await res.json();
   // Drop "(Official Video)", "[4K Remaster]" and the like, which narrow the search too much.
   return title.replace(/[([][^)\]]*(official|video|audio|lyric|remaster|4k|hd)[^)\]]*[)\]]/gi, '').trim();
-}
-
-// Several results, because many popular songs are locked and have to be skipped.
-const search = (terms) => `scsearch8:${terms}`;
-
-async function toTarget(input) {
-  if (!/^https?:\/\//i.test(input)) return search(input);
-  const { hostname, pathname } = new URL(input);
-  if (hostname === 'open.spotify.com' && pathname.includes('/track/')) {
-    return search(await spotifySearchTerms(input));
-  }
-  if (YOUTUBE_HOSTS.includes(hostname)) return search(await youtubeSearchTerms(input));
-  if (SOUNDCLOUD_HOSTS.includes(hostname)) return input;
-  throw new Error('Only SoundCloud, YouTube and Spotify track links are supported');
 }
 
 // Runs yt-dlp and parses the JSON it prints. With -i it skips locked results, and still
@@ -66,17 +53,44 @@ async function dumpJson(args) {
   return JSON.parse(stdout);
 }
 
-async function findTrack(input) {
-  const data = await dumpJson(['--', await toTarget(input)]);
+// The first playable track at a link or search.
+async function lookUp(target) {
+  const data = await dumpJson(['--playlist-items', '1:8', '--', target]);
   const found = data?.entries ? data.entries.find(Boolean) : data;
   if (!found) throw new Error('No playable results');
   return { id: String(found.id), title: found.title, url: found.webpage_url };
 }
 
-// The next song from SoundCloud's recommendations, skipping played and locked ones.
+// Tries YouTube first. The backup is marked, since it can be a different version of the song.
+async function youtubeOrSoundcloud(target, terms) {
+  try {
+    return await lookUp(target);
+  } catch (err) {
+    console.error('YouTube failed, trying SoundCloud:', err.message);
+    // Several results, because many popular songs are locked and have to be skipped.
+    const track = await lookUp(`scsearch8:${await terms()}`);
+    return { ...track, title: `${track.title} (SoundCloud version, YouTube failed)` };
+  }
+}
+
+async function findTrack(input) {
+  const byName = (terms) => youtubeOrSoundcloud(`ytsearch1:${terms}`, () => terms);
+  if (!/^https?:\/\//i.test(input)) return byName(input);
+  const { hostname, pathname } = new URL(input);
+  if (hostname === 'open.spotify.com' && pathname.includes('/track/')) {
+    return byName(await spotifySearchTerms(input));
+  }
+  if (YOUTUBE_HOSTS.includes(hostname)) return youtubeOrSoundcloud(input, () => youtubeSearchTerms(input));
+  if (SOUNDCLOUD_HOSTS.includes(hostname)) return lookUp(input);
+  throw new Error('Only SoundCloud, YouTube and Spotify track links are supported');
+}
+
+// The next song from YouTube's mix or SoundCloud's recommendations, skipping played and locked ones.
 async function findRelated(track, played) {
-  const page = `${track.url.split('?')[0]}/recommended`;
-  const data = await dumpJson(['--flat-playlist', '--playlist-end', '15', '--', page]);
+  const page = YOUTUBE_HOSTS.includes(new URL(track.url).hostname)
+    ? `https://www.youtube.com/watch?v=${track.id}&list=RD${track.id}`
+    : `${track.url.split('?')[0]}/recommended`;
+  const data = await dumpJson(['--yes-playlist', '--flat-playlist', '--playlist-end', '15', '--', page]);
   for (const next of data?.entries ?? []) {
     if (played.has(String(next.id))) continue;
     try {

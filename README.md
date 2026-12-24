@@ -19,8 +19,8 @@ leaves or restarts.
 
 Set the `BOT_TOKEN` variable and turn on **Message Content Intent** in the Discord Developer Portal.
 
-Music is streamed from SoundCloud. YouTube and Spotify links are only used to find the song's name
-there, so you may get a remix or cover when the original is locked.
+A YouTube link plays that video's audio. Song names and Spotify links are searched on YouTube, since
+Spotify's own audio is protected. If YouTube refuses, the bot plays a SoundCloud match and says so.
 
 Railway builds the bot from the `Dockerfile`. To run it on your own computer, install
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) and Node 22.12 or newer, then `npm install && npm start`.
