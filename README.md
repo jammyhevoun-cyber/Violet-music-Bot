@@ -26,5 +26,10 @@ Set the `BOT_TOKEN` variable and turn on **Message Content Intent** in the Disco
 A YouTube link plays that video's audio. Song names and Spotify links are searched on YouTube, since
 Spotify's own audio is protected. If YouTube refuses, the bot plays a SoundCloud match and says so.
 
+YouTube often refuses hosting servers ("Sign in to confirm you're not a bot"). To get past that, set
+`YOUTUBE_COOKIES` to the contents of a `cookies.txt` exported from a **spare** Google account, since YouTube
+may block it: sign in to YouTube in a private window, open `youtube.com/robots.txt`, export the cookies with a
+cookies.txt browser extension, then close the window.
+
 Railway builds the bot from the `Dockerfile`. To run it on your own computer, install
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) and Node 22.12 or newer, then `npm install && npm start`.

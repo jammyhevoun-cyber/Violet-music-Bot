@@ -13,6 +13,29 @@ const BASE_ARGS = ['--no-playlist', '--no-warnings', '--js-runtimes', 'node', '-
 const YOUTUBE_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
 const SOUNDCLOUD_HOSTS = ['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com'];
 
+// The cookies.txt of a signed-in (spare) Google account gets past YouTube's bot check.
+// The variable holds the file's text, or that text in base64.
+function readCookies(value = '') {
+  const isCookieFile = (text) => text.split('\n').some((line) => /youtube\.com\t/.test(line) && line.split('\t').length === 7);
+  const text = [value, Buffer.from(value, 'base64').toString()].map((v) => v.replaceAll('\r', '')).find(isCookieFile);
+  if (value && !text) console.error('YOUTUBE_COOKIES ignored: it is not a cookies.txt file with youtube.com cookies.');
+  if (!text) return null;
+  console.log('Using YouTube cookies.');
+  return `# Netscape HTTP Cookie File\n${text}\n`;
+}
+const COOKIES = readCookies(process.env.YOUTUBE_COOKIES);
+
+// yt-dlp rewrites its cookie file, so every run gets its own copy in its own folder.
+function cookieArgs(dir) {
+  if (!COOKIES) return [];
+  const file = path.join(dir, 'cookies.txt');
+  fs.writeFileSync(file, COOKIES, { mode: 0o600 });
+  return ['--cookies', file];
+}
+
+const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'song-'));
+const removeDir = (dir) => fs.rm(dir, { recursive: true, force: true }, () => {});
+
 // Spotify's audio is protected, so read the song's name and search for it.
 async function spotifySearchTerms(url) {
   const res = await fetch(url, {
@@ -42,17 +65,28 @@ async function youtubeSearchTerms(url) {
 }
 
 // Runs yt-dlp and parses the JSON it prints. With -i it skips locked results, and still
-// exits with an error when it skipped any, so the output decides whether it worked.
+// exits with an error when it skipped any, so what it found decides whether it worked.
 async function dumpJson(args) {
-  const stdout = await new Promise((resolve, reject) => {
-    execFile(
-      YTDLP,
-      [...BASE_ARGS, '-i', '--dump-single-json', ...args],
-      { timeout: 45_000, maxBuffer: 20 * 1024 * 1024 },
-      (err, out, errOut) => (out.trim() ? resolve(out) : reject(new Error(errOut.trim() || err?.message)))
-    );
-  });
-  return JSON.parse(stdout);
+  const dir = tempDir();
+  try {
+    return await new Promise((resolve, reject) => {
+      execFile(
+        YTDLP,
+        [...BASE_ARGS, ...cookieArgs(dir), '-i', '--dump-single-json', ...args],
+        { timeout: 45_000, maxBuffer: 20 * 1024 * 1024 },
+        (err, out, errOut) => {
+          let data = null;
+          try {
+            data = JSON.parse(out);
+          } catch {} // nothing usable was printed
+          if (data?.entries ? data.entries.some(Boolean) : data) return resolve(data);
+          reject(new Error(errOut.trim() || err?.message || 'No playable results'));
+        }
+      );
+    });
+  } finally {
+    removeDir(dir);
+  }
 }
 
 // The first playable track at a link or search.
@@ -109,9 +143,9 @@ async function findRelated(track, played) {
 function openAudio(url) {
   // yt-dlp saves pieces of the song in its working folder under fixed names. A skipped song leaves
   // its pieces behind, and a shared folder would let the next song play them.
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'song-'));
-  const child = spawn(YTDLP, [...BASE_ARGS, '--quiet', '-o', '-', '--', url], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
-  child.on('close', () => fs.rm(cwd, { recursive: true, force: true }, () => {}));
+  const cwd = tempDir();
+  const child = spawn(YTDLP, [...BASE_ARGS, ...cookieArgs(cwd), '--quiet', '-o', '-', '--', url], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.on('close', () => removeDir(cwd));
   child.on('error', (err) => console.error('yt-dlp failed to start:', err.message));
   child.stderr.on('data', (data) => console.error('yt-dlp:', data.toString().trim()));
   return child;
