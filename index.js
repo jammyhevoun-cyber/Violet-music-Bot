@@ -67,14 +67,40 @@ function stopAudio(session) {
 
 // Every message the bot sends is an embed (needs the Embed Links permission).
 function embed(text) {
-  if (typeof text !== 'string') return text; // already a whole message
+  if (typeof text !== 'string') {
+    const { plain, ...whole } = text; // already a whole message
+    return whole;
+  }
   return { embeds: [{ description: text, color: 0x5865f2 }] };
+}
+
+// The text under the voice channel's name (needs Set Voice Channel Status). null clears it.
+function setVoiceStatus(guildId, status) {
+  const channelId = getVoiceConnection(guildId)?.joinConfig.channelId;
+  if (!channelId) return Promise.resolve();
+  return client.rest
+    .put(`/channels/${channelId}/voice-status`, { body: { status: status?.slice(0, 500) ?? null } })
+    .catch((err) => console.error('Voice status failed:', err.message));
+}
+
+const showSong = (session) => setVoiceStatus(session.guildId, `🎶 ${session.track.title}`);
+
+// A "Playing" message, decorated with the animated GIF.
+function nowPlaying(text) {
+  return {
+    embeds: [{ description: text, color: 0x5865f2, thumbnail: { url: 'attachment://playing.gif' } }],
+    files: [`${__dirname}/playing.gif`],
+    plain: text // sent instead if the GIF is refused (no Attach Files permission)
+  };
 }
 
 // Tells people what the bot did on its own: in the voice channel's chat.
 async function notify(session, text) {
   try {
-    await session.textChannel.send(embed(text));
+    await session.textChannel.send(embed(text)).catch((err) => {
+      if (!text.plain) throw err;
+      return session.textChannel.send(embed(text.plain));
+    });
   } catch (err) {
     console.error('Message failed:', err.message);
   }
@@ -88,6 +114,7 @@ function startTrack(session, track) {
   if (session.played.size > 50) session.played.delete(session.played.values().next().value);
   session.audio = openAudio(track.url);
   session.player.play(createAudioResource(session.audio.stdout));
+  showSong(session);
 }
 
 function waitThenLeave(session) {
@@ -126,9 +153,10 @@ function onTrackEnd(session, oldState) {
   const next = session.queue.shift();
   if (next) {
     startTrack(session, next);
-    notify(session, `Playing: **${next.title}**`);
+    notify(session, nowPlaying(`Playing: **${next.title}**`));
     return;
   }
+  setVoiceStatus(session.guildId, null);
   whenQueueEmpty(session);
 }
 
@@ -157,7 +185,7 @@ async function playRelated(session) {
     const track = await findRelated(session.track, session.played);
     if (outdated()) return;
     startTrack(session, track);
-    await notify(session, `Autoplay: **${track.title}**`);
+    await notify(session, nowPlaying(`Autoplay: **${track.title}**`));
   } catch (err) {
     console.error('Autoplay failed:', err.message);
     if (!outdated()) {
@@ -177,7 +205,14 @@ function leave(guildId) {
     session.player.stop(true);
     stopAudio(session);
   }
-  getVoiceConnection(guildId)?.destroy();
+  const connection = getVoiceConnection(guildId);
+  if (!connection) return;
+  // Clear the status while still in the channel; afterwards it needs Manage Channels.
+  const cleared = setVoiceStatus(guildId, null);
+  Promise.race([cleared, new Promise((resolve) => setTimeout(resolve, 2_000))]).then(() => {
+    // Someone may have asked the bot back in the meantime.
+    if (!sessions.has(guildId) && connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
+  });
 }
 
 function connect(channel) {
@@ -216,7 +251,12 @@ function connect(channel) {
 // Answers go to the voice channel's chat. Outside a voice channel, reply where the command was typed.
 function reply(message, text, channel = sessions.get(message.guild.id)?.textChannel ?? message.member?.voice?.channel) {
   const sent = channel && channel.id !== message.channel.id ? channel.send(embed(text)) : message.reply(embed(text));
-  return sent.catch((err) => console.error('Reply failed:', err.message));
+  return sent
+    .catch((err) => {
+      if (!text.plain) throw err;
+      return reply(message, text.plain, channel);
+    })
+    .catch((err) => console.error('Reply failed:', err.message));
 }
 
 // Joins the author's voice channel. Returns the session, or null after telling them why not.
@@ -230,11 +270,14 @@ async function join(message) {
   const session = getSession(message.guild.id);
   session.textChannel = channel;
   try {
+    const from = getVoiceConnection(channel.guild.id)?.joinConfig.channelId;
+    if (from && from !== channel.id) await setVoiceStatus(channel.guild.id, null); // moving
     const connection = connect(channel);
     await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
     if (sessions.get(message.guild.id) !== session) return null; // v!l while connecting
     connection.subscribe(session.player);
     if (session.player.state.status === AudioPlayerStatus.Idle) waitThenLeave(session);
+    else if (from !== channel.id) showSong(session);
     return session;
   } catch (err) {
     console.error('Join failed:', err.message);
@@ -277,7 +320,7 @@ async function addTrack(session, message, lookup, stops) {
   } else if (idle) {
     session.failures = 0;
     startTrack(session, track);
-    reply(message, `Playing: **${track.title}**`);
+    reply(message, nowPlaying(`Playing: **${track.title}**`));
   } else {
     session.queue.push(track);
     reply(message, `Added to queue (#${session.queue.length}): **${track.title}**`);
