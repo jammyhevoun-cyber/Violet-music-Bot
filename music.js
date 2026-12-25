@@ -7,7 +7,9 @@ const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
 // The audio comes from YouTube, with SoundCloud as the backup because YouTube sometimes blocks
 // hosting servers. yt-dlp needs a JavaScript runtime for YouTube, and Node is already here.
 // "preview" formats are 30-second samples of subscriber-only songs, so they are excluded.
-const BASE_ARGS = ['--no-playlist', '--no-warnings', '--js-runtimes', 'node', '-f', 'bestaudio[format_id!*=preview]/best[format_id!*=preview]'];
+// YouTube often asks hosting servers to "confirm you're not a bot"; its embedded player usually
+// gets through, so it is asked too. The default players still cover videos that can't be embedded.
+const BASE_ARGS = ['--no-playlist', '--no-warnings', '--js-runtimes', 'node', '--extractor-args', 'youtube:player_client=default,web_embedded', '-f', 'bestaudio[format_id!*=preview]/18/best[format_id!*=preview]'];
 const YOUTUBE_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
 const SOUNDCLOUD_HOSTS = ['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com'];
 
