@@ -45,6 +45,7 @@ function getSession(guildId) {
       skipped: false,
       stops: 0, // counts v!stop, so songs asked for before it are dropped
       autoplay: false,
+      loop: false, // repeats the current song
       stay: false, // 24/7
       track: null, // last track started, which autoplay follows on from
       played: new Set(),
@@ -102,6 +103,7 @@ function waitThenLeave(session) {
 function onTrackEnd(session, oldState) {
   if (sessions.get(session.guildId) !== session) return; // the bot is leaving
   stopAudio(session);
+  const { skipped } = session;
   if (session.skipped) {
     session.skipped = false;
     session.failures = 0;
@@ -110,8 +112,15 @@ function onTrackEnd(session, oldState) {
     session.failures = oldState.resource?.playbackDuration < 5_000 ? session.failures + 1 : 0;
     if (session.track) {
       const what = session.failures ? 'Could not play' : 'Finished playing';
-      notify(session, `${what} **${session.track.title}**.`);
+      // A looping song restarts quietly; failures are still reported.
+      if (!session.loop || session.failures) notify(session, `${what} **${session.track.title}**.`);
     }
+  }
+
+  if (session.loop && !skipped && session.track) {
+    if (session.failures < 3) return startTrack(session, session.track);
+    session.loop = false;
+    notify(session, 'Loop turned off because the song keeps failing.');
   }
 
   const next = session.queue.shift();
@@ -295,6 +304,7 @@ async function stop(message) {
   session.stops++;
   session.queue = [];
   session.track = null; // gives autoplay nothing to follow on from
+  session.loop = false;
   if (!idle) {
     session.skipped = true;
     session.player.stop(true);
@@ -312,6 +322,12 @@ async function toggleAutoplay(message) {
   if (session.autoplay && idle && !session.loading && getVoiceConnection(message.guild.id)) {
     await playRelated(session);
   }
+}
+
+async function toggleLoop(message) {
+  const session = getSession(message.guild.id);
+  session.loop = !session.loop;
+  await reply(message, `Loop is **${session.loop ? 'on' : 'off'}**.`);
 }
 
 async function toggleStay(message) {
@@ -347,6 +363,7 @@ client.on(Events.MessageCreate, async (message) => {
   if (command === 'p') await play(message, words.join(' '));
   if (command === 's') await skip(message);
   if (command === 'stop') await stop(message);
+  if (command === 'loop') await toggleLoop(message);
   if (command === 'auto') await toggleAutoplay(message);
   if (command === '247') await toggleStay(message);
   if (command === 'l') {
