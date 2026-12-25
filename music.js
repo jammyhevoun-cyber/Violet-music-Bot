@@ -60,7 +60,8 @@ async function lookUp(target) {
   const data = await dumpJson(['--playlist-items', '1:8', '--', target]);
   const found = data?.entries ? data.entries.find(Boolean) : data;
   if (!found) throw new Error('No playable results');
-  return { id: String(found.id), title: found.title, url: found.webpage_url };
+  const { title, webpage_url: url, duration, thumbnail } = found;
+  return { id: String(found.id), title, url, duration, thumbnail };
 }
 
 // Tries YouTube first. The backup is marked, since it can be a different version of the song.

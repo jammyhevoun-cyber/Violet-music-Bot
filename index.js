@@ -18,6 +18,8 @@ const HELP = {
 };
 // Without 24/7 the bot leaves after this long with nothing playing.
 const IDLE_LEAVE_MS = 5 * 60_000;
+// How often the "Playing" message's timer moves. Faster runs into Discord's edit limit.
+const TIMER_MS = 5_000;
 
 const client = new Client({
   intents: [
@@ -50,6 +52,7 @@ function getSession(guildId) {
       track: null, // last track started, which autoplay follows on from
       played: new Set(),
       failures: 0,
+      card: null, // the newest "Playing" message
       textChannel: null, // the chat of the voice channel the bot is in
       idleTimer: null
     };
@@ -67,10 +70,7 @@ function stopAudio(session) {
 
 // Every message the bot sends is an embed (needs the Embed Links permission).
 function embed(text) {
-  if (typeof text !== 'string') {
-    const { plain, ...whole } = text; // already a whole message
-    return whole;
-  }
+  if (typeof text !== 'string') return text; // already a whole message
   return { embeds: [{ description: text, color: 0x5865f2 }] };
 }
 
@@ -85,22 +85,89 @@ function setVoiceStatus(guildId, status) {
 
 const showSong = (session) => setVoiceStatus(session.guildId, `🎶 ${session.track.title}`);
 
-// A "Playing" message, decorated with the animated GIF.
-function nowPlaying(text) {
-  return {
-    embeds: [{ description: text, color: 0x5865f2, thumbnail: { url: 'attachment://playing.gif' } }],
-    files: [`${__dirname}/playing.gif`],
-    plain: text // sent instead if the GIF is refused (no Attach Files permission)
-  };
+// Every command as a button. Discord allows five in a row.
+const button = (id, label, emoji, style = 2) => ({ type: 2, custom_id: `music:${id}`, label, emoji: { name: emoji }, style });
+const BUTTONS = [
+  [button('p', 'Add song', '➕', 1), button('s', 'Skip', '⏭️'), button('stop', 'Stop', '⏹️', 4), button('loop', 'Loop', '🔁'), button('auto', 'Autoplay', '✨')],
+  [button('247', '24/7', '🌙'), button('join', 'Join', '🔊', 3), button('l', 'Leave', '👋', 4), button('help', 'Help', '❓')]
+].map((components) => ({ type: 1, components }));
+
+// What the "Add song" button asks for.
+const SONG_FORM = {
+  custom_id: 'music:song',
+  title: 'Add a song',
+  components: [
+    { type: 1, components: [{ type: 4, custom_id: 'song', style: 1, label: 'Song name or link', required: true, max_length: 500 }] }
+  ]
+};
+
+function clock(seconds) {
+  const s = Math.floor(seconds);
+  const pad = (n) => String(n).padStart(2, '0');
+  const h = Math.floor(s / 3600);
+  const m = Math.floor(s / 60) % 60;
+  return h ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
+}
+
+// The "Playing" message: the song's photo, the time played (unless elapsedMs is null) and the buttons.
+function cardMessage({ label, track }, elapsedMs) {
+  let text = `${label}: **${track.title}**`;
+  if (elapsedMs !== null) {
+    const seconds = elapsedMs / 1000;
+    if (track.duration) {
+      const at = Math.min(Math.floor((seconds / track.duration) * 12), 11);
+      text += `\n\n\`${clock(Math.min(seconds, track.duration))}\` ${'▬'.repeat(at)}🔘${'▬'.repeat(11 - at)} \`${clock(track.duration)}\``;
+    } else {
+      text += `\n\n\`${clock(seconds)}\``;
+    }
+  }
+  const card = { description: text, color: 0x5865f2 };
+  if (track.thumbnail) card.thumbnail = { url: track.thumbnail };
+  return { embeds: [card], components: BUTTONS };
+}
+
+// Posts the card for the song that just started and keeps its timer running.
+async function showCard(session, label, send) {
+  closeCard(session);
+  const card = { label, track: session.track };
+  session.card = card;
+  card.message = await send(cardMessage(card, 0));
+  if (session.card !== card) return removeButtons(card); // replaced while sending
+  if (card.message) card.timer = setInterval(() => tick(session, card), TIMER_MS);
+}
+
+async function tick(session, card) {
+  if (card.busy) return; // Discord is still taking the last edit
+  const { status, resource } = session.player.state;
+  const playing = session.track === card.track && status !== AudioPlayerStatus.Idle;
+  if (!playing) clearInterval(card.timer);
+  card.busy = true;
+  try {
+    await card.message.edit(cardMessage(card, playing ? (resource?.playbackDuration ?? 0) : null));
+  } catch (err) {
+    clearInterval(card.timer); // the message was probably deleted
+    console.error('Timer update failed:', err.message);
+  }
+  card.busy = false;
+}
+
+// Only the newest card keeps its buttons.
+function removeButtons(card) {
+  card.message?.edit({ ...cardMessage(card, null), components: [] }).catch((err) => console.error('Card update failed:', err.message));
+}
+
+function closeCard(session) {
+  const { card } = session;
+  if (!card) return;
+  session.card = null;
+  clearInterval(card.timer);
+  removeButtons(card);
 }
 
 // Tells people what the bot did on its own: in the voice channel's chat.
 async function notify(session, text) {
   try {
-    await session.textChannel.send(embed(text)).catch((err) => {
-      if (!text.plain) throw err;
-      return session.textChannel.send(embed(text.plain));
-    });
+    return await session.textChannel.send(embed(text));
   } catch (err) {
     console.error('Message failed:', err.message);
   }
@@ -153,7 +220,7 @@ function onTrackEnd(session, oldState) {
   const next = session.queue.shift();
   if (next) {
     startTrack(session, next);
-    notify(session, nowPlaying(`Playing: **${next.title}**`));
+    showCard(session, 'Playing', (card) => notify(session, card));
     return;
   }
   setVoiceStatus(session.guildId, null);
@@ -185,7 +252,7 @@ async function playRelated(session) {
     const track = await findRelated(session.track, session.played);
     if (outdated()) return;
     startTrack(session, track);
-    await notify(session, nowPlaying(`Autoplay: **${track.title}**`));
+    await showCard(session, 'Autoplay', (card) => notify(session, card));
   } catch (err) {
     console.error('Autoplay failed:', err.message);
     if (!outdated()) {
@@ -201,6 +268,7 @@ function leave(guildId) {
   const session = sessions.get(guildId);
   if (session) {
     clearTimeout(session.idleTimer);
+    closeCard(session);
     sessions.delete(guildId); // songs still being looked up are dropped
     session.player.stop(true);
     stopAudio(session);
@@ -251,12 +319,7 @@ function connect(channel) {
 // Answers go to the voice channel's chat. Outside a voice channel, reply where the command was typed.
 function reply(message, text, channel = sessions.get(message.guild.id)?.textChannel ?? message.member?.voice?.channel) {
   const sent = channel && channel.id !== message.channel.id ? channel.send(embed(text)) : message.reply(embed(text));
-  return sent
-    .catch((err) => {
-      if (!text.plain) throw err;
-      return reply(message, text.plain, channel);
-    })
-    .catch((err) => console.error('Reply failed:', err.message));
+  return sent.catch((err) => console.error('Reply failed:', err.message));
 }
 
 // Joins the author's voice channel. Returns the session, or null after telling them why not.
@@ -320,7 +383,7 @@ async function addTrack(session, message, lookup, stops) {
   } else if (idle) {
     session.failures = 0;
     startTrack(session, track);
-    reply(message, nowPlaying(`Playing: **${track.title}**`));
+    showCard(session, 'Playing', (card) => reply(message, card));
   } else {
     session.queue.push(track);
     reply(message, `Added to queue (#${session.queue.length}): **${track.title}**`);
@@ -399,11 +462,15 @@ client.on(Events.MessageCreate, async (message) => {
   if (!first.toLowerCase().startsWith(PREFIX)) return;
   const command = first.slice(PREFIX.length).toLowerCase();
 
+  await run(command, message, words.join(' '));
+});
+
+async function run(command, message, input) {
   if (command === 'help') await reply(message, HELP);
   if (command === 'join') {
     if (await join(message)) await reply(message, 'Joined your voice channel.');
   }
-  if (command === 'p') await play(message, words.join(' '));
+  if (command === 'p') await play(message, input);
   if (command === 's') await skip(message);
   if (command === 'stop') await stop(message);
   if (command === 'loop') await toggleLoop(message);
@@ -413,6 +480,26 @@ client.on(Events.MessageCreate, async (message) => {
     const channel = sessions.get(message.guild.id)?.textChannel; // forgotten by leave()
     leave(message.guild.id);
     await reply(message, 'Left the voice channel.', channel ?? message.member?.voice?.channel);
+  }
+}
+
+// A button press or the "Add song" form runs the same code as the typed command.
+client.on(Events.InteractionCreate, async (interaction) => {
+  if (!interaction.guild || !interaction.customId?.startsWith('music:')) return;
+  const command = interaction.customId.slice('music:'.length);
+  try {
+    if (command === 'p') return await interaction.showModal(SONG_FORM);
+    const input = command === 'song' ? interaction.fields.getTextInputValue('song').trim() : '';
+    await interaction.deferUpdate(); // Discord wants an answer within 3 seconds
+    const message = {
+      guild: interaction.guild,
+      member: interaction.member,
+      channel: { id: interaction.channelId },
+      reply: (payload) => interaction.followUp(payload)
+    };
+    await run(command === 'song' ? 'p' : command, message, input);
+  } catch (err) {
+    console.error('Button failed:', err.message);
   }
 });
 
