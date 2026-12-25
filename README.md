@@ -15,6 +15,9 @@
 The bot posts in the chat of its voice channel when a song finishes, autoplay picks or fails, or it leaves or is
 disconnected. Replies to commands go there too, all as embeds, so the bot needs **Embed Links**.
 
+While a song plays, its name shows as the voice channel's status, which needs **Set Voice Channel Status**.
+"Playing" messages carry an animated GIF, which needs **Attach Files**.
+
 With 24/7 off, the bot leaves after 5 minutes with nothing playing. Settings reset when the bot
 leaves or restarts.
 

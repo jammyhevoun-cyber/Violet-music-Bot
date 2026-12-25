@@ -9,6 +9,6 @@ RUN apt-get update \
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev
-COPY index.js music.js help.jpg ./
+COPY index.js music.js help.jpg playing.gif ./
 
 CMD ["node", "index.js"]
