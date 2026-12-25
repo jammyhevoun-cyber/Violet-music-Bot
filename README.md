@@ -8,6 +8,7 @@
 | `v!s` | Skips to the next song |
 | `v!stop` | Stops the music and clears the queue, without leaving |
 | `v!l` | Leaves the voice channel and clears the queue |
+| `v!loop` | Turns repeating the current song on or off |
 | `v!auto` | Turns autoplay of related songs on or off |
 | `v!247` | Turns 24/7 on or off |
 
